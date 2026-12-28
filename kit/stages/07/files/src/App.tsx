@@ -1,0 +1,314 @@
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ChangeEvent } from 'react';
+import { FileText, FolderOpen, X } from 'lucide-react';
+import { listen } from '@tauri-apps/api/event';
+import { applyUserEdit } from './markdown/document';
+import { confirmClose, isNative, onCloseRequested, onOpenPaths, openPath, pickAndOpen, saveDocument, saveDocumentAs, takePendingPaths, type NativeDocument } from './native';
+import * as native from './native';
+import { isWindows, shortcutText } from './platform';
+
+type Session = { key: number; document: NativeDocument | null; name: string; original: string; draft: string; kind: 'file' | 'new' | 'example' };
+type Notice = { kind: 'info' | 'error'; message: string };
+// One Notion-style editor for reading (editable=false) and editing; lazy so the app shell loads first. 설계 §2 읽기 화면
+const NotionEditor = lazy(() => import('./notion/NotionEditor').then(module => ({ default: module.NotionEditor })));
+
+function errorMessage(error: unknown): string {
+  if (typeof error === 'object' && error && 'message' in error) return String(error.message);
+  return String(error);
+}
+function isConflict(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && 'code' in error && error.code === 'CONFLICT';
+}
+
+export default function App() {
+  const [session, setSession] = useState<Session | null>(null);
+  const [notice, setNotice] = useState<Notice | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [guardOpen, setGuardOpen] = useState(false);
+  const [conflictPath, setConflictPath] = useState<string | null>(null);
+  const [pendingOpenVersion, setPendingOpenVersion] = useState(0);
+  const input = useRef<HTMLInputElement>(null);
+  const current = useRef(session);
+  const busyRef = useRef(false);
+  const guardResolver = useRef<((proceed: boolean) => void) | null>(null);
+  const pendingOpenPaths = useRef<string[]>([]);
+  const editorSnapshot = useRef<(() => string | null) | null>(null);
+  const pendingScroll = useRef<number | null>(null);
+  const compositionActive = useRef(false);
+  const actionRef = useRef<{ open: () => Promise<void>; save: (as?: boolean) => Promise<boolean>; openPaths: (paths: string[]) => Promise<void>; close: (quitting?: boolean) => Promise<void> } | null>(null);
+  current.current = session;
+  const dirty = session !== null && session.draft !== session.original;
+
+  const showError = useCallback((error: unknown) => setNotice({ kind: 'error', message: errorMessage(error) }), []);
+  const updateContent = useCallback((text: string) => {
+    const active = current.current;
+    if (!active) return;
+    const draft = applyUserEdit(active.original, active.draft, text);
+    if (active.draft === draft) return;
+    const next = { ...active, draft }; current.current = next; setSession(next);
+  }, []);
+  const restoreDocumentScroll = useCallback(() => {
+    const top = pendingScroll.current;
+    if (top === null) return;
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      if (pendingScroll.current !== top) return;
+      const scroll = document.getElementById('document-scroll');
+      if (scroll) {
+        const behavior = scroll.style.scrollBehavior;
+        scroll.style.scrollBehavior = 'auto';
+        scroll.scrollTop = top;
+        scroll.style.scrollBehavior = behavior;
+      }
+      pendingScroll.current = null;
+    }));
+  }, []);
+  const rememberDocumentScroll = () => { pendingScroll.current = document.getElementById('document-scroll')?.scrollTop ?? 0; };
+  const onEditorSnapshotReady = useCallback((read: (() => string | null) | null) => {
+    editorSnapshot.current = read;
+    if (read) restoreDocumentScroll();
+  }, [restoreDocumentScroll]);
+  const collectEditorChanges = useCallback(() => {
+    const active = current.current;
+    const text = editorSnapshot.current?.();
+    if (!active || text === null || text === undefined) return;
+    updateContent(text);
+  }, [updateContent]);
+
+  function installDocument(document: NativeDocument | null, content: string, name: string, kind: Session['kind'], scrollTop?: number) {
+    editorSnapshot.current = null;
+    pendingScroll.current = scrollTop ?? null;
+    compositionActive.current = false;
+    const next = { key: Date.now() + Math.random(), document, name, original: content, draft: content, kind };
+    current.current = next;
+    setSession(next);
+    setNotice(null);
+    setConflictPath(null);
+    if (scrollTop === undefined) documentScrollTop();
+  }
+
+  async function save(as = false): Promise<boolean> {
+    collectEditorChanges();
+    const snapshot = current.current;
+    if (!snapshot || busyRef.current) return false;
+    if (!isNative()) {
+      setNotice({ kind: 'info', message: '브라우저 미리보기에서는 컴퓨터 파일을 저장하지 않습니다. 마크다움 앱에서 저장해 주세요.' });
+      return false;
+    }
+    if (!as && snapshot.document && snapshot.draft === snapshot.original) return true;
+    busyRef.current = true;
+    setBusy(true);
+    try {
+      const saved = as || !snapshot.document
+        ? await saveDocumentAs(snapshot.draft, snapshot.document?.path ?? `${snapshot.name.replace(/\.(md|markdown)$/i, '')}.md`)
+        : await saveDocument(snapshot.document, snapshot.draft);
+      if (!saved) return false;
+      collectEditorChanges();
+      const latest = current.current;
+      const safeToLeave = latest?.key === snapshot.key && latest.draft === snapshot.draft;
+      if (latest?.key === snapshot.key) current.current = { ...latest, document: saved, name: saved.name, kind: 'file', original: saved.content, draft: safeToLeave ? saved.content : latest.draft };
+      setSession(previous => {
+        if (!previous || previous.key !== snapshot.key) return previous;
+        const next = { ...previous, document: saved, name: saved.name, kind: 'file' as const, original: saved.content, draft: previous.draft === snapshot.draft ? saved.content : previous.draft };
+        current.current = next;
+        return next;
+      });
+      setNotice({ kind: 'info', message: safeToLeave ? '파일에 저장했습니다.' : '파일에 저장했습니다. 저장 중 추가한 변경 사항은 아직 저장하지 않았습니다.' });
+      setConflictPath(null);
+      return safeToLeave && current.current?.draft === current.current?.original;
+    } catch (error) {
+      if (isConflict(error) && snapshot.document) setConflictPath(snapshot.document.path);
+      else showError(error);
+      return false;
+    } finally { busyRef.current = false; setBusy(false); }
+  }
+
+  async function guardChanges(keepInOtherViews = false): Promise<boolean> {
+    collectEditorChanges();
+    const active = current.current;
+    if (!active || active.draft === active.original) return true;
+    if (guardResolver.current) return false;
+    setGuardOpen(true);
+    return new Promise(resolve => { guardResolver.current = resolve; });
+  }
+
+  function answerGuard(proceed: boolean) {
+    setGuardOpen(false);
+    guardResolver.current?.(proceed);
+    guardResolver.current = null;
+  }
+
+  async function open() {
+    if (busyRef.current || !await guardChanges(true)) return;
+    if (!isNative()) { input.current?.click(); return; }
+    busyRef.current = true; setBusy(true);
+    try {
+      const document = await pickAndOpen();
+      if (document) installDocument(document, document.content, document.name, 'file');
+    } catch (error) { showError(error); }
+    finally { busyRef.current = false; setBusy(false); }
+  }
+
+  async function openPaths(paths: string[]) {
+    if (!paths.length) return;
+    if (busyRef.current || guardResolver.current) {
+      pendingOpenPaths.current.push(...paths);
+      setPendingOpenVersion(value => value + 1);
+      return;
+    }
+    if (!await guardChanges(true)) return;
+    busyRef.current = true; setBusy(true);
+    try {
+      const document = await openPath(paths[0]);
+      installDocument(document, document.content, document.name, 'file');
+      if (paths.length > 1) setNotice({ kind: 'info', message: `${paths.length}개 중 첫 번째 파일을 열었습니다. 다른 파일은 파일 열기에서 선택해 주세요.` });
+    } catch (error) { showError(error); }
+    finally { busyRef.current = false; setBusy(false); }
+  }
+
+  async function replaceFromDisk(path: string): Promise<boolean> {
+    const snapshot = current.current;
+    if (!snapshot || busyRef.current) return false;
+    const top = document.getElementById('document-scroll')?.scrollTop ?? 0;
+    busyRef.current = true; setBusy(true);
+    try {
+      const document = await openPath(path);
+      collectEditorChanges();
+      if (current.current?.key !== snapshot.key || current.current.draft !== snapshot.draft) {
+        setNotice({ kind: 'info', message: '새 입력을 보호하도록 새로고침을 중단했습니다. 편집을 마친 뒤 다시 눌러 주세요.' });
+        return false;
+      }
+      installDocument(document, document.content, document.name, 'file', top);
+      setConflictPath(null);
+      return true;
+    } catch (error) { showError(error); setConflictPath(null); return false; }
+    finally { busyRef.current = false; setBusy(false); }
+  }
+
+  async function close(quitting = false) {
+    if (busyRef.current || !await guardChanges(!quitting)) { if (quitting) await native.cancelQuit(); return; }
+    busyRef.current = true; setBusy(true);
+    try {
+      await confirmClose();
+    } catch (error) { showError(error); if (quitting) await native.cancelQuit(); }
+    finally { busyRef.current = false; setBusy(false); }
+  }
+
+  actionRef.current = { open, save, openPaths, close };
+
+  useEffect(() => {
+    if (busyRef.current || guardResolver.current || !pendingOpenPaths.current.length) return;
+    const paths = pendingOpenPaths.current.splice(0);
+    void actionRef.current?.openPaths(paths);
+  }, [busy, guardOpen, pendingOpenVersion]);
+
+  useEffect(() => {
+    document.title = session ? `${dirty ? '● ' : ''}${session.name} — 마크다움` : '마크다움';
+  }, [session?.name, dirty]);
+
+  useEffect(() => {
+    let disposed = false;
+    const unlisten: (() => void)[] = [];
+    async function register() {
+      try {
+        const stopOpen = await onOpenPaths(paths => { void actionRef.current?.openPaths(paths); });
+        if (disposed) { stopOpen(); return; } unlisten.push(stopOpen);
+        const stopClose = await onCloseRequested(quitting => { void actionRef.current?.close(quitting); });
+        if (disposed) { stopClose(); return; } unlisten.push(stopClose);
+        if (isNative()) {
+          const stopMenu = await listen<string>('menu-action', event => {
+            const actions = actionRef.current;
+            if (event.payload === 'open') void actions?.open();
+            else if (event.payload === 'save') void actions?.save();
+            else if (event.payload === 'save-as') void actions?.save(true);
+          }, { target: native.windowLabel() });
+          if (disposed) { stopMenu(); return; } unlisten.push(stopMenu);
+        }
+        const paths = await takePendingPaths();
+        if (!disposed && paths.length) await actionRef.current?.openPaths(paths);
+      } catch (error) { if (!disposed) showError(error); }
+    }
+    void register();
+    const beforeUnload = (event: BeforeUnloadEvent) => {
+      collectEditorChanges();
+      const active = current.current;
+      if (active && active.draft !== active.original) { event.preventDefault(); event.returnValue = ''; }
+    };
+    const keyDown = (event: KeyboardEvent) => {
+      const windowsApp = isNative() && isWindows();
+      if (isNative() && !windowsApp) return; // macOS menu accelerators own desktop shortcuts; Windows has no app menu.
+      if (event.defaultPrevented || event.repeat || event.isComposing || compositionActive.current || event.altKey || event.metaKey === event.ctrlKey) return;
+      const actions = actionRef.current;
+      if (event.key.toLowerCase() === 'o' && !event.shiftKey) { event.preventDefault(); void actions?.open(); }
+      else if (event.key.toLowerCase() === 's') { event.preventDefault(); void actions?.save(event.shiftKey); }
+      else if (windowsApp && event.key.toLowerCase() === 'w' && !event.shiftKey) { event.preventDefault(); void native.windowShortcut('close').catch(showError); }
+      else if (windowsApp && event.key.toLowerCase() === 'q' && !event.shiftKey) { event.preventDefault(); void native.windowShortcut('quit').catch(showError); }
+      // Like the macOS menu, a handled chord never reaches the editor (Ctrl+Shift+S must not also strike the selection).
+      if (windowsApp && event.defaultPrevented) event.stopImmediatePropagation();
+    };
+    window.addEventListener('beforeunload', beforeUnload);
+    window.addEventListener('keydown', keyDown, true);
+    const compositionStart = () => { compositionActive.current = true; };
+    const compositionEnd = () => { compositionActive.current = false; };
+    window.addEventListener('compositionstart', compositionStart, true);
+    window.addEventListener('compositionend', compositionEnd, true);
+    return () => { disposed = true; unlisten.forEach(stop => stop()); window.removeEventListener('beforeunload', beforeUnload); window.removeEventListener('keydown', keyDown, true); window.removeEventListener('compositionstart', compositionStart, true); window.removeEventListener('compositionend', compositionEnd, true); };
+  }, [showError]);
+
+  useEffect(() => {
+    if (!guardOpen && !conflictPath) return;
+    const dialog = document.querySelector<HTMLElement>(conflictPath ? '.conflict-backdrop .dialog' : '.dialog');
+    const buttons = () => Array.from(dialog?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)') ?? []);
+    buttons()[0]?.focus();
+    const trap = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        if (conflictPath) setConflictPath(null); else answerGuard(false);
+      }
+      if (event.key !== 'Tab') return;
+      const items = buttons();
+      const first = items[0], last = items.at(-1);
+      if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
+      else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
+    };
+    window.addEventListener('keydown', trap, true);
+    return () => window.removeEventListener('keydown', trap, true);
+  }, [guardOpen, conflictPath]);
+
+  async function browserFile(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    try {
+      const bytes = await file.arrayBuffer();
+      const content = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+      installDocument(null, content, file.name, 'file');
+      setNotice({ kind: 'info', message: '브라우저 미리보기입니다. 파일 저장과 Finder에서 열기는 마크다움 앱에서 사용할 수 있습니다.' });
+    } catch { showError('UTF-8 마크다운 파일을 읽을 수 없습니다. 파일 형식과 문자 인코딩을 확인해 주세요.'); }
+  }
+
+  return <div className="app-shell">
+    <input ref={input} className="sr-only" type="file" accept=".md,.markdown,text/markdown,text/plain" onChange={browserFile} aria-label="마크다운 파일 선택" />
+    <div className="app-content" inert={guardOpen || !!conflictPath}>
+    <header className="toolbar">
+      <div className="toolbar-start">
+        <button className="button quiet open-button" title={shortcutText('열기 (⌘O)')} onClick={() => void open()} disabled={busy}><FolderOpen size={17} /><span>열기</span></button>
+      </div>
+      <div className="toolbar-end">
+      </div>
+    </header>
+
+    {notice && <div className={`notice ${notice.kind}`} role={notice.kind === 'error' ? 'alert' : 'status'}><span>{notice.message}</span><button className="icon-button" aria-label="안내 닫기" onClick={() => setNotice(null)}><X size={16} /></button></div>}
+
+    {!session ? <main className="empty-state"><div className="empty-file"><FileText size={43} strokeWidth={1.15} /><span>md</span></div><h1>마크다운 파일을 열어 주세요</h1><p>내 컴퓨터의 문서를 편안하게 읽고 편집합니다.</p><button className="button primary" onClick={() => void open()}><FolderOpen size={18} />파일 열기<span className="keycap">{shortcutText('⌘O')}</span></button><small className="empty-hint">.md 또는 .markdown 파일을 이 창으로 끌어올 수도 있습니다.</small></main> : <div className="workspace">
+      <main className={`document-scroll`} id="document-scroll">
+        <div className="notion-page"><Suspense fallback={<div className="document-body editor-loading" role="status">편집기를 여는 중…</div>}><NotionEditor key={`${session.key}-edit`} source={session.draft} documentPath={session.document?.path} onChange={updateContent} onSnapshotReady={onEditorSnapshotReady} onError={message => { collectEditorChanges(); showError(message); }} /></Suspense></div>
+      </main>
+    </div>}
+    <footer className="status-bar"><span>{session ? (dirty ? '저장하지 않은 변경 사항' : session.document ? '모든 변경 사항 저장됨' : session.kind === 'example' ? '예시 문서 · 저장하면 새 파일이 됩니다' : session.kind === 'file' ? '브라우저 미리보기 · 저장할 수 없음' : '새 문서 · 아직 저장하지 않음') : '마크다운'}</span><span>{session && <>{session.draft.length.toLocaleString()}자</>}</span></footer>
+    </div>
+
+    {guardOpen && <div className="dialog-backdrop"><section className="dialog" role="alertdialog" aria-modal="true" aria-labelledby="unsaved-title" aria-describedby="unsaved-description"><div className="dialog-icon"><FileText size={25} /></div><h2 id="unsaved-title">변경 사항을 저장할까요?</h2><p id="unsaved-description">‘{current.current?.name}’에 저장하지 않은 변경 사항이 있습니다.</p><div className="dialog-actions"><button className="button" onClick={() => answerGuard(false)} autoFocus>취소</button><button className="button" onClick={() => answerGuard(true)}>저장하지 않음</button><button className="button primary" disabled={busy} onClick={async () => { if (await save()) answerGuard(true); }}>저장</button></div></section></div>}
+    {conflictPath && <div className="dialog-backdrop conflict-backdrop"><section className="dialog" role="alertdialog" aria-modal="true" aria-labelledby="conflict-title"><h2 id="conflict-title">파일이 다른 곳에서 변경됐습니다</h2><p>편집 중인 내용은 그대로 남아 있습니다. 다른 이름으로 저장하거나, 현재 편집을 버리고 디스크의 파일을 다시 열 수 있습니다.</p><div className="dialog-actions conflict-actions"><button className="button" disabled={busy} onClick={() => setConflictPath(null)}>계속 편집</button><button className="button" disabled={busy} onClick={async () => { if (await replaceFromDisk(conflictPath) && guardResolver.current) answerGuard(false); }}>디스크 파일 다시 열기</button><button className="button primary" disabled={busy} onClick={async () => { if (await save(true)) { setConflictPath(null); if (guardResolver.current) answerGuard(true); } }}>다른 이름으로 저장</button></div></section></div>}
+  </div>;
+}
+
+function documentScrollTop() { requestAnimationFrame(() => document.getElementById('document-scroll')?.scrollTo({ top: 0 })); }

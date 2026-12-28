@@ -1,0 +1,434 @@
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ChangeEvent } from 'react';
+import { Braces, Check, FilePlus2, FileText, FolderOpen, List, Moon, MoreHorizontal, PencilLine, Save, Sun, X } from 'lucide-react';
+import { listen } from '@tauri-apps/api/event';
+import { applyUserEdit, editorText, resolveDocumentLink, richEditLimitations } from './markdown/document';
+import type { DocumentHeading } from './notion/editor/headingAnchors';
+import { EXAMPLE_MARKDOWN } from './fixtures/example';
+import { confirmClose, isNative, onCloseRequested, onOpenPaths, openPath, pickAndOpen, saveDocument, saveDocumentAs, takePendingPaths, type NativeDocument } from './native';
+import * as native from './native';
+import { ariaShortcut, isWindows, shortcutText } from './platform';
+
+type Mode = 'read' | 'edit' | 'source';
+type Theme = 'system' | 'light' | 'dark';
+type Session = { key: number; document: NativeDocument | null; name: string; original: string; draft: string; kind: 'file' | 'new' | 'example' };
+type Notice = { kind: 'info' | 'error'; message: string };
+const modeNames: Record<Mode, string> = { read: '읽기', edit: '편집', source: '고급 편집' };
+// One Notion-style editor for reading (editable=false) and editing; lazy so the app shell loads first. 설계 §2 읽기 화면
+const NotionEditor = lazy(() => import('./notion/NotionEditor').then(module => ({ default: module.NotionEditor })));
+const ignoreReadChange = () => {};
+
+function preference<T extends string>(key: string, fallback: T): T {
+  try { return (localStorage.getItem(key) as T) ?? fallback; } catch { return fallback; }
+}
+function errorMessage(error: unknown): string {
+  if (typeof error === 'object' && error && 'message' in error) return String(error.message);
+  return String(error);
+}
+function isConflict(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && 'code' in error && error.code === 'CONFLICT';
+}
+
+export default function App() {
+  const [session, setSession] = useState<Session | null>(null);
+  const [mode, setMode] = useState<Mode>('read');
+  const [theme, setTheme] = useState<Theme>(() => preference('markdown:theme', 'system'));
+  const [systemDark, setSystemDark] = useState(() => window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false);
+  const [outlineOpen, setOutlineOpen] = useState(false);
+  const [headings, setHeadings] = useState<DocumentHeading[]>([]);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [notice, setNotice] = useState<Notice | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [guardOpen, setGuardOpen] = useState(false);
+  const [conflictPath, setConflictPath] = useState<string | null>(null);
+  const [pendingOpenVersion, setPendingOpenVersion] = useState(0);
+  const input = useRef<HTMLInputElement>(null);
+  const current = useRef(session);
+  const busyRef = useRef(false);
+  const guardResolver = useRef<((proceed: boolean) => void) | null>(null);
+  const pendingOpenPaths = useRef<string[]>([]);
+  const editorSnapshot = useRef<(() => string | null) | null>(null);
+  const pendingScroll = useRef<number | null>(null);
+  const compositionActive = useRef(false);
+  const modeRef = useRef(mode); modeRef.current = mode;
+  const actionRef = useRef<{ open: () => Promise<void>; save: (as?: boolean) => Promise<boolean>; new: () => Promise<void>; openPaths: (paths: string[]) => Promise<void>; close: (quitting?: boolean) => Promise<void>; toggleEditing: () => Promise<void> } | null>(null);
+  current.current = session;
+  const dirty = session !== null && session.draft !== session.original;
+  const dark = theme === 'dark' || (theme === 'system' && systemDark);
+
+  const showError = useCallback((error: unknown) => setNotice({ kind: 'error', message: errorMessage(error) }), []);
+  const updateContent = useCallback((text: string) => {
+    const active = current.current;
+    if (!active) return;
+    const draft = applyUserEdit(active.original, active.draft, text);
+    if (active.draft === draft) return;
+    const next = { ...active, draft }; current.current = next; setSession(next);
+  }, []);
+  const restoreDocumentScroll = useCallback(() => {
+    const top = pendingScroll.current;
+    if (top === null) return;
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      if (pendingScroll.current !== top) return;
+      const scroll = document.getElementById('document-scroll');
+      if (scroll) {
+        const behavior = scroll.style.scrollBehavior;
+        scroll.style.scrollBehavior = 'auto';
+        scroll.scrollTop = top;
+        scroll.style.scrollBehavior = behavior;
+      }
+      pendingScroll.current = null;
+    }));
+  }, []);
+  const rememberDocumentScroll = () => { pendingScroll.current = document.getElementById('document-scroll')?.scrollTop ?? 0; };
+  const onEditorSnapshotReady = useCallback((read: (() => string | null) | null) => {
+    editorSnapshot.current = read;
+    if (read) restoreDocumentScroll();
+  }, [restoreDocumentScroll]);
+  const collectEditorChanges = useCallback(() => {
+    const active = current.current;
+    const text = editorSnapshot.current?.();
+    if (!active || text === null || text === undefined) return;
+    updateContent(text);
+  }, [updateContent]);
+
+  const chooseMode = useCallback((next: Mode, content = current.current?.draft ?? '') => {
+    if (next === 'edit') {
+      const reasons = richEditLimitations(content);
+      if (reasons.length) {
+        modeRef.current = 'read'; setMode('read');
+        setNotice({ kind: 'info', message: `문서 편집으로 저장하면 바뀌는 형식이 있습니다: ${reasons.join(', ')}. 형식을 보존하도록 읽기 화면을 유지했습니다. 더 보기의 ‘고급: Markdown 원문 편집’에서 고칠 수 있습니다.` });
+        return;
+      }
+    }
+    setNotice(null);
+    modeRef.current = next; setMode(next);
+  }, []);
+
+  async function requestEditing(next: Mode = 'edit') {
+    collectEditorChanges();
+    if (next === 'edit' && richEditLimitations(current.current?.draft ?? '').length) { chooseMode(next); return; }
+    rememberDocumentScroll(); chooseMode(next);
+  }
+
+  function installDocument(document: NativeDocument | null, content: string, name: string, kind: Session['kind'], preferredMode?: Mode, scrollTop?: number) {
+    editorSnapshot.current = null;
+    pendingScroll.current = scrollTop ?? null;
+    compositionActive.current = false;
+    const next = { key: Date.now() + Math.random(), document, name, original: content, draft: content, kind };
+    current.current = next;
+    setSession(next);
+    setHeadings([]);
+    setNotice(null);
+    setConflictPath(null);
+    setSettingsOpen(false);
+    chooseMode(preferredMode ?? 'read', content);
+    if (scrollTop === undefined) documentScrollTop();
+  }
+
+  async function save(as = false): Promise<boolean> {
+    collectEditorChanges();
+    const snapshot = current.current;
+    if (!snapshot || busyRef.current) return false;
+    if (!isNative()) {
+      setNotice({ kind: 'info', message: '브라우저 미리보기에서는 컴퓨터 파일을 저장하지 않습니다. 마크다움 앱에서 저장해 주세요.' });
+      return false;
+    }
+    if (!as && snapshot.document && snapshot.draft === snapshot.original) return true;
+    busyRef.current = true;
+    setBusy(true);
+    try {
+      const saved = as || !snapshot.document
+        ? await saveDocumentAs(snapshot.draft, snapshot.document?.path ?? `${snapshot.name.replace(/\.(md|markdown)$/i, '')}.md`)
+        : await saveDocument(snapshot.document, snapshot.draft);
+      if (!saved) return false;
+      collectEditorChanges();
+      const latest = current.current;
+      const safeToLeave = latest?.key === snapshot.key && latest.draft === snapshot.draft;
+      if (latest?.key === snapshot.key) current.current = { ...latest, document: saved, name: saved.name, kind: 'file', original: saved.content, draft: safeToLeave ? saved.content : latest.draft };
+      setSession(previous => {
+        if (!previous || previous.key !== snapshot.key) return previous;
+        const next = { ...previous, document: saved, name: saved.name, kind: 'file' as const, original: saved.content, draft: previous.draft === snapshot.draft ? saved.content : previous.draft };
+        current.current = next;
+        return next;
+      });
+      setNotice({ kind: 'info', message: safeToLeave ? '파일에 저장했습니다.' : '파일에 저장했습니다. 저장 중 추가한 변경 사항은 아직 저장하지 않았습니다.' });
+      setConflictPath(null);
+      return safeToLeave && current.current?.draft === current.current?.original;
+    } catch (error) {
+      if (isConflict(error) && snapshot.document) setConflictPath(snapshot.document.path);
+      else showError(error);
+      return false;
+    } finally { busyRef.current = false; setBusy(false); }
+  }
+
+  async function guardChanges(keepInOtherViews = false): Promise<boolean> {
+    collectEditorChanges();
+    const active = current.current;
+    if (!active || active.draft === active.original) return true;
+    if (guardResolver.current) return false;
+    setGuardOpen(true);
+    return new Promise(resolve => { guardResolver.current = resolve; });
+  }
+
+  function answerGuard(proceed: boolean) {
+    setGuardOpen(false);
+    guardResolver.current?.(proceed);
+    guardResolver.current = null;
+  }
+
+  async function open() {
+    if (busyRef.current || !await guardChanges(true)) return;
+    if (!isNative()) { input.current?.click(); return; }
+    busyRef.current = true; setBusy(true);
+    try {
+      const document = await pickAndOpen();
+      if (document) installDocument(document, document.content, document.name, 'file');
+    } catch (error) { showError(error); }
+    finally { busyRef.current = false; setBusy(false); }
+  }
+
+  async function openPaths(paths: string[]) {
+    if (!paths.length) return;
+    if (busyRef.current || guardResolver.current) {
+      pendingOpenPaths.current.push(...paths);
+      setPendingOpenVersion(value => value + 1);
+      return;
+    }
+    if (!await guardChanges(true)) return;
+    busyRef.current = true; setBusy(true);
+    try {
+      const document = await openPath(paths[0]);
+      installDocument(document, document.content, document.name, 'file');
+      if (paths.length > 1) setNotice({ kind: 'info', message: `${paths.length}개 중 첫 번째 파일을 열었습니다. 다른 파일은 파일 열기에서 선택해 주세요.` });
+    } catch (error) { showError(error); }
+    finally { busyRef.current = false; setBusy(false); }
+  }
+
+  async function newDocument() {
+    if (busyRef.current || !await guardChanges(true)) return;
+    try { installDocument(null, '', '제목 없는 문서.md', 'new', 'edit'); }
+    catch (error) { showError(error); }
+  }
+
+  async function replaceFromDisk(path: string): Promise<boolean> {
+    const snapshot = current.current;
+    if (!snapshot || busyRef.current) return false;
+    const top = document.getElementById('document-scroll')?.scrollTop ?? 0;
+    busyRef.current = true; setBusy(true);
+    try {
+      const document = await openPath(path);
+      collectEditorChanges();
+      if (current.current?.key !== snapshot.key || current.current.draft !== snapshot.draft) {
+        setNotice({ kind: 'info', message: '새 입력을 보호하도록 새로고침을 중단했습니다. 편집을 마친 뒤 다시 눌러 주세요.' });
+        return false;
+      }
+      installDocument(document, document.content, document.name, 'file', modeRef.current, top);
+      setConflictPath(null);
+      return true;
+    } catch (error) { showError(error); setConflictPath(null); return false; }
+    finally { busyRef.current = false; setBusy(false); }
+  }
+
+  async function toggleEditing() {
+    if (!current.current || busyRef.current || guardResolver.current || conflictPath || compositionActive.current) return;
+    if (mode === 'read') { try { await requestEditing(); } catch (error) { showError(error); } return; }
+    collectEditorChanges();
+    if (!isNative()) {
+      rememberDocumentScroll();
+      chooseMode('read');
+      setNotice({ kind: 'info', message: '브라우저 미리보기에서는 파일을 저장하지 않습니다. 편집한 내용은 현재 화면에 남아 있습니다.' });
+      return;
+    }
+    if (await save()) {
+      rememberDocumentScroll(); chooseMode('read');
+    }
+  }
+
+  async function close(quitting = false) {
+    if (busyRef.current || !await guardChanges(!quitting)) { if (quitting) await native.cancelQuit(); return; }
+    busyRef.current = true; setBusy(true);
+    try {
+      await confirmClose();
+    } catch (error) { showError(error); if (quitting) await native.cancelQuit(); }
+    finally { busyRef.current = false; setBusy(false); }
+  }
+
+  actionRef.current = { open, save, new: newDocument, openPaths, close, toggleEditing };
+
+  useEffect(() => {
+    if (busyRef.current || guardResolver.current || !pendingOpenPaths.current.length) return;
+    const paths = pendingOpenPaths.current.splice(0);
+    void actionRef.current?.openPaths(paths);
+  }, [busy, guardOpen, pendingOpenVersion]);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    document.documentElement.dataset.appearance = dark ? 'dark' : 'light';
+    try { localStorage.setItem('markdown:theme', theme); } catch { /* Preference is optional. */ }
+  }, [theme, dark]);
+  useEffect(() => {
+    const media = window.matchMedia?.('(prefers-color-scheme: dark)');
+    if (!media) return;
+    const changed = (event: MediaQueryListEvent) => setSystemDark(event.matches);
+    media.addEventListener('change', changed);
+    return () => media.removeEventListener('change', changed);
+  }, []);
+  useEffect(() => {
+    void native.setWindowTheme(theme === 'system' ? null : theme).catch(() => {
+      setNotice({ kind: 'info', message: '문서 화면의 테마를 변경했습니다. 창 제목 표시줄의 테마는 적용하지 못했지만 문서 편집은 계속할 수 있습니다.' });
+    });
+  }, [theme]);
+  useEffect(() => {
+    document.title = session ? `${dirty ? '● ' : ''}${session.name} — 마크다움` : '마크다움';
+  }, [session?.name, dirty]);
+
+  useEffect(() => {
+    let disposed = false;
+    const unlisten: (() => void)[] = [];
+    async function register() {
+      try {
+        const stopOpen = await onOpenPaths(paths => { void actionRef.current?.openPaths(paths); });
+        if (disposed) { stopOpen(); return; } unlisten.push(stopOpen);
+        const stopClose = await onCloseRequested(quitting => { void actionRef.current?.close(quitting); });
+        if (disposed) { stopClose(); return; } unlisten.push(stopClose);
+        if (isNative()) {
+          const stopMenu = await listen<string>('menu-action', event => {
+            const actions = actionRef.current;
+            if (event.payload === 'open') void actions?.open();
+            else if (event.payload === 'save') void actions?.save();
+            else if (event.payload === 'save-as') void actions?.save(true);
+            else if (event.payload === 'new') void actions?.new();
+            else if (event.payload === 'toggle-edit') void actions?.toggleEditing();
+          }, { target: native.windowLabel() });
+          if (disposed) { stopMenu(); return; } unlisten.push(stopMenu);
+        }
+        const paths = await takePendingPaths();
+        if (!disposed && paths.length) await actionRef.current?.openPaths(paths);
+      } catch (error) { if (!disposed) showError(error); }
+    }
+    void register();
+    const beforeUnload = (event: BeforeUnloadEvent) => {
+      collectEditorChanges();
+      const active = current.current;
+      if (active && active.draft !== active.original) { event.preventDefault(); event.returnValue = ''; }
+    };
+    const keyDown = (event: KeyboardEvent) => {
+      const commandEnter = event.key === 'Enter' && event.metaKey !== event.ctrlKey && !event.shiftKey && !event.altKey;
+      if (commandEnter) {
+        // Own this chord before editor keymaps and WKWebView's menu fallback.
+        // Native-menu events consumed before reaching the DOM use the same
+        // action separately; cancelling this DOM event prevents that fallback.
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        if (!event.repeat && !event.isComposing && !compositionActive.current) {
+          void actionRef.current?.toggleEditing();
+        }
+        return;
+      }
+      const windowsApp = isNative() && isWindows();
+      if (isNative() && !windowsApp) return; // macOS menu accelerators own desktop shortcuts; Windows has no app menu.
+      if (event.defaultPrevented || event.repeat || event.isComposing || compositionActive.current || event.altKey || event.metaKey === event.ctrlKey) return;
+      const actions = actionRef.current;
+      if (event.key.toLowerCase() === 'o' && !event.shiftKey) { event.preventDefault(); void actions?.open(); }
+      else if (event.key.toLowerCase() === 's') { event.preventDefault(); void actions?.save(event.shiftKey); }
+      else if (event.key.toLowerCase() === 'n' && !event.shiftKey) { event.preventDefault(); void actions?.new(); }
+      else if (windowsApp && event.key.toLowerCase() === 'w' && !event.shiftKey) { event.preventDefault(); void native.windowShortcut('close').catch(showError); }
+      else if (windowsApp && event.key.toLowerCase() === 'q' && !event.shiftKey) { event.preventDefault(); void native.windowShortcut('quit').catch(showError); }
+      // Like the macOS menu, a handled chord never reaches the editor (Ctrl+Shift+S must not also strike the selection).
+      if (windowsApp && event.defaultPrevented) event.stopImmediatePropagation();
+    };
+    window.addEventListener('beforeunload', beforeUnload);
+    window.addEventListener('keydown', keyDown, true);
+    const compositionStart = () => { compositionActive.current = true; };
+    const compositionEnd = () => { compositionActive.current = false; };
+    window.addEventListener('compositionstart', compositionStart, true);
+    window.addEventListener('compositionend', compositionEnd, true);
+    return () => { disposed = true; unlisten.forEach(stop => stop()); window.removeEventListener('beforeunload', beforeUnload); window.removeEventListener('keydown', keyDown, true); window.removeEventListener('compositionstart', compositionStart, true); window.removeEventListener('compositionend', compositionEnd, true); };
+  }, [showError]);
+
+  useEffect(() => {
+    if (!guardOpen && !conflictPath) return;
+    const dialog = document.querySelector<HTMLElement>(conflictPath ? '.conflict-backdrop .dialog' : '.dialog');
+    const buttons = () => Array.from(dialog?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)') ?? []);
+    buttons()[0]?.focus();
+    const trap = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        if (conflictPath) setConflictPath(null); else answerGuard(false);
+      }
+      if (event.key !== 'Tab') return;
+      const items = buttons();
+      const first = items[0], last = items.at(-1);
+      if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
+      else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
+    };
+    window.addEventListener('keydown', trap, true);
+    return () => window.removeEventListener('keydown', trap, true);
+  }, [guardOpen, conflictPath]);
+
+  async function browserFile(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    try {
+      const bytes = await file.arrayBuffer();
+      const content = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+      installDocument(null, content, file.name, 'file');
+      setNotice({ kind: 'info', message: '브라우저 미리보기입니다. 파일 저장과 Finder에서 열기는 마크다움 앱에서 사용할 수 있습니다.' });
+    } catch { showError('UTF-8 마크다운 파일을 읽을 수 없습니다. 파일 형식과 문자 인코딩을 확인해 주세요.'); }
+  }
+
+  async function followLink(href: string) {
+    if (/^(https?:|mailto:)/i.test(href)) {
+      if (isNative()) {
+        try { await native.openExternal(href); } catch (error) { showError(error); }
+      } else window.open(href, '_blank', 'noopener,noreferrer');
+      return;
+    }
+    const path = current.current?.document?.path;
+    const target = path ? resolveDocumentLink(path, href) : null;
+    if (target && isNative()) await openPaths([target]);
+    else setNotice({ kind: 'info', message: `이 링크는 현재 화면에서 열 수 없습니다: ${href}` });
+  }
+
+  return <div className="app-shell">
+    <input ref={input} className="sr-only" type="file" accept=".md,.markdown,text/markdown,text/plain" onChange={browserFile} aria-label="마크다운 파일 선택" />
+    <div className="app-content" inert={guardOpen || !!conflictPath}>
+    <header className="toolbar">
+      <div className="toolbar-start">
+        <button className="button quiet new-button" title={shortcutText('새로 만들기 (⌘N)')} onClick={() => void newDocument()} disabled={busy}><FilePlus2 size={17} /><span>새로 만들기</span></button>
+        <button className="button quiet open-button" title={shortcutText('열기 (⌘O)')} onClick={() => void open()} disabled={busy}><FolderOpen size={17} /><span>열기</span></button>
+      </div>
+      <div className="toolbar-end">
+        {session && <button className={`icon-button outline-toggle ${outlineOpen ? 'active' : ''}`} title="목차" aria-label="목차 열기 또는 닫기" aria-pressed={outlineOpen} onClick={() => setOutlineOpen(value => !value)}><List size={19} /></button>}
+        {session && <button className={`button edit-toggle ${mode !== 'read' ? 'editing' : ''}`} aria-label={mode === 'read' ? '문서 편집' : '저장하고 읽기로 돌아가기'} title={shortcutText(`${mode === 'read' ? '문서 편집' : '저장하고 읽기로 돌아가기'} (⌘↵)`)} aria-keyshortcuts={ariaShortcut('Meta+Enter')} aria-pressed={mode !== 'read'} disabled={busy} onClick={() => void toggleEditing()}>{mode === 'read' ? <PencilLine size={16} /> : <Check size={16} />}<span>{busy ? '처리 중…' : mode === 'read' ? '편집' : '완료'}</span></button>}
+        <button className="icon-button theme-toggle" aria-label={dark ? '밝은 모드로 전환' : '다크모드 켜기'} title={dark ? '밝은 모드로 전환' : '다크모드 켜기'} aria-pressed={dark} onClick={() => setTheme(dark ? 'light' : 'dark')}>{dark ? <Sun size={18} /> : <Moon size={18} />}</button>
+        <div className="settings-anchor">
+          <button className="icon-button" aria-label="더 보기" title="더 보기" aria-expanded={settingsOpen} onClick={() => setSettingsOpen(value => !value)}><MoreHorizontal size={21} /></button>
+          {settingsOpen && <><button className="menu-backdrop" aria-label="메뉴 닫기" onClick={() => setSettingsOpen(false)} /><div className="settings-menu">
+            <button disabled={!session || busy} onClick={() => { setSettingsOpen(false); void save(true); }}><Save size={16} />다른 이름으로 저장<span className="shortcut">{shortcutText('⇧⌘S')}</span></button>
+            <div className="menu-rule" />
+            <button disabled={!session || busy} onClick={() => { setSettingsOpen(false); void requestEditing('source').catch(showError); }}><Braces size={16} />고급: Markdown 원문 편집</button>
+          </div></>}
+        </div>
+      </div>
+    </header>
+
+    {notice && <div className={`notice ${notice.kind}`} role={notice.kind === 'error' ? 'alert' : 'status'}><span>{notice.message}</span><button className="icon-button" aria-label="안내 닫기" onClick={() => setNotice(null)}><X size={16} /></button></div>}
+
+    {!session ? <main className="empty-state"><div className="empty-file"><FileText size={43} strokeWidth={1.15} /><span>md</span></div><h1>마크다운 파일을 열어 주세요</h1><p>내 컴퓨터의 문서를 편안하게 읽고 편집합니다.</p><button className="button primary" onClick={() => void open()}><FolderOpen size={18} />파일 열기<span className="keycap">{shortcutText('⌘O')}</span></button><div className="empty-links"><button onClick={() => void newDocument()}>새 문서</button><span>·</span><button onClick={() => installDocument(null, EXAMPLE_MARKDOWN, '마크다운 예시.md', 'example')}>예시 문서 둘러보기</button></div><small className="empty-hint">.md 또는 .markdown 파일을 이 창으로 끌어올 수도 있습니다.</small></main> : <div className="workspace">
+      {outlineOpen && <aside className="outline" aria-label="문서 목차"><div className="outline-label">목차<button className="icon-button" aria-label="목차 닫기" onClick={() => setOutlineOpen(false)}><X size={14} /></button></div>{mode === 'read' && headings.length ? <nav>{headings.map(heading => <button key={heading.id} style={{ paddingLeft: `${12 + Math.max(heading.level - 1, 0) * 12}px` }} onClick={() => document.getElementById(heading.id)?.scrollIntoView({ behavior: 'smooth', block: 'start' })}>{heading.text}</button>)}</nav> : <p className="outline-empty">{mode !== 'read' ? '읽기 모드에서 목차를 볼 수 있습니다.' : '제목을 추가하면 목차가 표시됩니다.'}</p>}</aside>}
+      <main className={`document-scroll ${outlineOpen ? 'with-outline' : ''}`} id="document-scroll">
+        {mode === 'read' && <article className="notion-page" aria-label="마크다운 읽기 화면"><Suspense fallback={<div className="document-body editor-loading" role="status">문서를 여는 중…</div>}><NotionEditor key={`${session.key}-read`} source={session.draft} editable={false} theme={dark ? 'dark' : 'light'} documentPath={session.document?.path} onHeadings={setHeadings} onReady={restoreDocumentScroll} onLink={href => void followLink(href)} onChange={ignoreReadChange} onError={showError} /></Suspense></article>}
+        {mode === 'edit' && <div className="notion-page"><Suspense fallback={<div className="document-body editor-loading" role="status">편집기를 여는 중…</div>}><NotionEditor key={`${session.key}-edit`} source={session.draft} theme={dark ? 'dark' : 'light'} documentPath={session.document?.path} onChange={updateContent} onSnapshotReady={onEditorSnapshotReady} onError={message => { collectEditorChanges(); setMode('read'); showError(message); }} /></Suspense></div>}
+        {mode === 'source' && <div className="source-wrapper"><div className="source-label"><Braces size={15} />Markdown 원문<span>문법과 확장 블록을 그대로 편집합니다.</span></div><textarea key={`${session.key}-source`} aria-label="마크다운 원문 편집" className="source-editor" spellCheck={false} value={editorText(session.draft)} placeholder="# 새로운 문서" onChange={event => updateContent(event.target.value)} /></div>}
+      </main>
+    </div>}
+    <footer className="status-bar"><span>{session ? (dirty ? '저장하지 않은 변경 사항' : session.document ? '모든 변경 사항 저장됨' : session.kind === 'example' ? '예시 문서 · 저장하면 새 파일이 됩니다' : session.kind === 'file' ? '브라우저 미리보기 · 저장할 수 없음' : '새 문서 · 아직 저장하지 않음') : '마크다운'}</span><span>{session && <>{session.draft.length.toLocaleString()}자<span className="status-separator">·</span>{modeNames[mode]}</>}</span></footer>
+    </div>
+
+    {guardOpen && <div className="dialog-backdrop"><section className="dialog" role="alertdialog" aria-modal="true" aria-labelledby="unsaved-title" aria-describedby="unsaved-description"><div className="dialog-icon"><FileText size={25} /></div><h2 id="unsaved-title">변경 사항을 저장할까요?</h2><p id="unsaved-description">‘{current.current?.name}’에 저장하지 않은 변경 사항이 있습니다.</p><div className="dialog-actions"><button className="button" onClick={() => answerGuard(false)} autoFocus>취소</button><button className="button" onClick={() => answerGuard(true)}>저장하지 않음</button><button className="button primary" disabled={busy} onClick={async () => { if (await save()) answerGuard(true); }}>저장</button></div></section></div>}
+    {conflictPath && <div className="dialog-backdrop conflict-backdrop"><section className="dialog" role="alertdialog" aria-modal="true" aria-labelledby="conflict-title"><h2 id="conflict-title">파일이 다른 곳에서 변경됐습니다</h2><p>편집 중인 내용은 그대로 남아 있습니다. 다른 이름으로 저장하거나, 현재 편집을 버리고 디스크의 파일을 다시 열 수 있습니다.</p><div className="dialog-actions conflict-actions"><button className="button" disabled={busy} onClick={() => setConflictPath(null)}>계속 편집</button><button className="button" disabled={busy} onClick={async () => { if (await replaceFromDisk(conflictPath) && guardResolver.current) answerGuard(false); }}>디스크 파일 다시 열기</button><button className="button primary" disabled={busy} onClick={async () => { if (await save(true)) { setConflictPath(null); if (guardResolver.current) answerGuard(true); } }}>다른 이름으로 저장</button></div></section></div>}
+  </div>;
+}
+
+function documentScrollTop() { requestAnimationFrame(() => document.getElementById('document-scroll')?.scrollTo({ top: 0 })); }
