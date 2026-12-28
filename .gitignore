@@ -1,0 +1,6 @@
+# 수강생이 만드는 앱과 실행 중에 생기는 파일
+/app/
+/kit/dev.log
+/kit/dev.pid
+/kit/next.md
+.DS_Store
